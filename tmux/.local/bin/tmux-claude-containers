@@ -9,7 +9,15 @@ self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 # its pid/tty as hidden trailing fields (tab-separated, via fzf's
 # --with-nth) so the visible text can stay human-readable while jump/kill
 # still key off the exact process.
+#
+# The topic shown first on each line is Claude's conversation title. Claude
+# Code writes it to the terminal title (OSC), so tmux holds it as the pane's
+# #{pane_title}, which is 1:1 with the container's tty. Fallback: the latest
+# "ai-title" in that conversation's transcript under ~/.claude/projects.
 list_containers() {
+  local titles
+  titles=$(tmux list-panes -a -F '#{pane_tty}	#{pane_title}' 2>/dev/null)
+
   ps -eo pid=,tty=,etime=,args= | awk '
     {
       pid = $1; tty = $2; etime = $3
@@ -30,9 +38,39 @@ list_containers() {
     started=$(ps -o lstart= -p "$pid" 2>/dev/null | awk '{print $4}' | cut -d: -f1,2)
     tag=""
     [[ -n "$resume_id" ]] && tag=", resumed $resume_id"
-    display=$(printf '%s  —  started %s, up %s%s' "$wd" "${started:-?}" "$etime" "$tag")
+    topic=$(pane_topic "$tty" "$titles")
+    [[ -z "$topic" ]] && topic=$(transcript_topic "$wd" "$resume_id")
+    display=$(printf '%-45.45s  %s  —  started %s, up %s%s' \
+      "${topic:-(no title yet)}" "$wd" "${started:-?}" "$etime" "$tag")
     printf '%s\t%s\t%s\n' "$display" "$pid" "$tty"
   done
+}
+
+# Prints the pane title for the given tty (from the "tty\ttitle" map), minus
+# Claude's leading status glyph. Empty when the title is just the hostname
+# (tmux's default, meaning Claude hasn't set one).
+pane_topic() {
+  local tty="$1" titles="$2" title
+  [[ -z "$tty" || "$tty" == "?" ]] && return 0
+  title=$(printf '%s\n' "$titles" | awk -F'\t' -v tty="/dev/$tty" '$1 == tty { print $2; exit }')
+  title=$(printf '%s' "$title" | sed -E 's/^[^[:alnum:]]+[[:space:]]*//')
+  [[ "$title" == "$(hostname)" || "$title" == "$(hostname -s)" ]] && return 0
+  printf '%s' "$title"
+}
+
+# Prints the latest ai-title from the transcript: the resumed conversation's
+# file when its id prefix is known, else the newest one for that directory.
+transcript_topic() {
+  local wd="$1" resume_id="$2" dir f
+  [[ -z "$wd" ]] && return 0
+  dir=~/.claude/projects/"${wd//[\/.]/-}"
+  if [[ -n "$resume_id" ]]; then
+    f=$(ls -t "$dir"/"$resume_id"*.jsonl 2>/dev/null | head -1)
+  else
+    f=$(ls -t "$dir"/*.jsonl 2>/dev/null | head -1)
+  fi
+  [[ -z "$f" ]] && return 0
+  grep '"type":"ai-title"' "$f" | tail -1 | sed -E 's/.*"aiTitle":"([^"]*)".*/\1/'
 }
 
 # Sends SIGINT to each given pid, after a single y/N confirmation — the same
